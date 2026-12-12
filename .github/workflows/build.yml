@@ -1,0 +1,189 @@
+# Cirro iOS 构建（公开仓库，只放构建流程）。
+#
+# 源码在私有仓库 feice11/cirro-ios，用 CIRRO_SRC_TOKEN 拉下来编译。公开仓库谁都能看日志、下载产物，所以：
+# - 只能手动触发（或 Claude 用 API 触发），不响应 push / pull_request，fork 拿不到密钥也跑不起来；
+# - 安装包、冒烟结果、完整编译日志都传到私有仓库的 Release，这里一个产物都不留；
+# - 公开日志里只打印出错行、存活结果和 App 自己的 I/W/E 日志，不打印源码片段；
+# - 不缓存编译产物（只缓存公开的工具链和依赖包）。
+name: Cirro iOS build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "私有仓库里要构建的分支、标签或提交"
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cirro-ios-build
+  cancel-in-progress: true
+
+env:
+  SRC_REPO: feice11/cirro-ios
+  RELEASE_TAG: ios-build-${{ github.run_number }}
+
+jobs:
+  build:
+    if: github.repository_owner == 'feice11'
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out private source
+        uses: actions/checkout@v5
+        with:
+          repository: feice11/cirro-ios
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CIRRO_SRC_TOKEN }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/checkout@v5
+        with:
+          path: ci
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache toolchains and public dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.konan
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: deps-${{ runner.os }}-${{ hashFiles('src/ios/build.gradle.kts', 'src/ios/shared/build.gradle.kts', 'src/API/ncm-ios/Cargo.lock') }}
+          restore-keys: deps-${{ runner.os }}-
+
+      - name: Build Rust core
+        run: bash ci/scripts/quiet.sh build/rust.log bash src/ios/scripts/build-rust.sh
+
+      - name: Build app (unsigned)
+        run: |
+          brew install xcodegen >/dev/null
+          cd src/ios/iosApp && xcodegen generate --quiet
+          cd "$GITHUB_WORKSPACE"
+          bash ci/scripts/quiet.sh build/xcodebuild.log \
+            xcodebuild -project src/ios/iosApp/Cirro.xcodeproj -scheme Cirro -configuration Release \
+              -sdk iphoneos -destination 'generic/platform=iOS' \
+              -derivedDataPath src/ios/iosApp/build/DerivedData \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          APP=src/ios/iosApp/build/DerivedData/Build/Products/Release-iphoneos/Cirro.app
+          test -f "$APP/Cirro"
+          ls "$APP"/cirro-res/font/*.ttf >/dev/null
+          mkdir -p out/Payload && cp -R "$APP" out/Payload/
+          (cd out && zip -qry Cirro-unsigned.ipa Payload && ls -lh Cirro-unsigned.ipa)
+
+      - name: Publish to private release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.CIRRO_SRC_TOKEN }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          files=()
+          [ -f out/Cirro-unsigned.ipa ] && files+=(out/Cirro-unsigned.ipa)
+          if [ "$JOB_STATUS" != "success" ]; then
+            for f in build/*.log; do [ -f "$f" ] && gzip -c "$f" > "out/device-$(basename "$f").gz" && files+=("out/device-$(basename "$f").gz"); done
+          fi
+          bash ci/scripts/publish.sh "设备包：$JOB_STATUS" "${files[@]}"
+
+  smoke:
+    if: github.repository_owner == 'feice11'
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out private source
+        uses: actions/checkout@v5
+        with:
+          repository: feice11/cirro-ios
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CIRRO_SRC_TOKEN }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/checkout@v5
+        with:
+          path: ci
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache toolchains and public dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.konan
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: deps-${{ runner.os }}-${{ hashFiles('src/ios/build.gradle.kts', 'src/ios/shared/build.gradle.kts', 'src/API/ncm-ios/Cargo.lock') }}
+          restore-keys: deps-${{ runner.os }}-
+
+      - name: Build Rust core for simulator
+        env:
+          CIRRO_RUST_TARGET: aarch64-apple-ios-sim
+          CIRRO_RUST_PLATFORM: iphonesimulator
+        run: bash ci/scripts/quiet.sh build/rust.log bash src/ios/scripts/build-rust.sh
+
+      - name: Build app for simulator
+        run: |
+          brew install xcodegen >/dev/null
+          cd src/ios/iosApp && xcodegen generate --quiet
+          cd "$GITHUB_WORKSPACE"
+          bash ci/scripts/quiet.sh build/xcodebuild-sim.log \
+            xcodebuild -project src/ios/iosApp/Cirro.xcodeproj -scheme Cirro -configuration Release \
+              -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+              -derivedDataPath src/ios/iosApp/build/DerivedData \
+              CODE_SIGNING_ALLOWED=NO build
+          test -f src/ios/iosApp/build/DerivedData/Build/Products/Release-iphonesimulator/Cirro.app/Cirro
+
+      - name: Launch in simulator
+        run: |
+          mkdir -p smoke
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for k in sorted(d, reverse=True) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone')))")
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b >/dev/null
+          xcrun simctl install "$UDID" src/ios/iosApp/build/DerivedData/Build/Products/Release-iphonesimulator/Cirro.app
+          START=$(date -u +"%Y-%m-%d %H:%M:%S")
+          xcrun simctl launch --console-pty "$UDID" com.nevoit.cirro > smoke/console.log 2>&1 &
+          sleep 45
+          xcrun simctl io "$UDID" screenshot smoke/screen.png >/dev/null 2>&1 || true
+          if xcrun simctl spawn "$UDID" launchctl list | grep -q com.nevoit.cirro; then echo ALIVE > smoke/result.txt; else echo DEAD > smoke/result.txt; fi
+          xcrun simctl spawn "$UDID" log show --start "$START" --predicate 'process == "Cirro"' --style compact > smoke/system.log 2>&1 || true
+          cp ~/Library/Logs/DiagnosticReports/Cirro* smoke/ 2>/dev/null || true
+          # 公开日志只留结论和 App 自己打的日志行；崩溃报告、系统日志只进私有 Release
+          echo "result: $(cat smoke/result.txt)"
+          echo "crash reports: $(ls smoke/Cirro* 2>/dev/null | wc -l | tr -d ' ')"
+          grep -E '^[IWE]/' smoke/console.log | tail -60 || true
+
+      - name: Publish to private release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.CIRRO_SRC_TOKEN }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          mkdir -p out
+          [ -d smoke ] && (cd smoke && zip -qr ../out/smoke-results.zip .)
+          files=()
+          [ -f out/smoke-results.zip ] && files+=(out/smoke-results.zip)
+          for f in build/*.log; do [ -f "$f" ] && gzip -c "$f" > "out/sim-$(basename "$f").gz" && files+=("out/sim-$(basename "$f").gz"); done
+          # 冒烟摘要写进 Release 说明，私有仓库里直接能读
+          {
+            echo "### 冒烟：$(cat smoke/result.txt 2>/dev/null || echo 未运行)（$JOB_STATUS）"
+            echo '```'; tail -150 smoke/console.log 2>/dev/null; echo '```'
+            for c in smoke/Cirro*; do [ -f "$c" ] && { echo "#### $(basename "$c")"; echo '```'; head -150 "$c"; echo '```'; }; done
+            echo '#### 系统日志（末尾）'; echo '```'; tail -60 smoke/system.log 2>/dev/null; echo '```'
+          } > out/smoke-notes.md
+          SMOKE_NOTES=out/smoke-notes.md bash ci/scripts/publish.sh "冒烟：$(cat smoke/result.txt 2>/dev/null || echo 未运行)" "${files[@]}"
