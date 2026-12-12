@@ -150,18 +150,21 @@ jobs:
           test -f src/ios/iosApp/build/DerivedData/Build/Products/Release-iphonesimulator/Cirro.app/Cirro
 
       - name: Launch in simulator
+        timeout-minutes: 12
         run: |
+          # macOS 没有 timeout 命令，用 perl 的 alarm 给可能卡住的命令设上限
+          lim() { perl -e 'alarm shift; exec @ARGV' "$@"; }
           mkdir -p smoke
           UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for k in sorted(d, reverse=True) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone')))")
           xcrun simctl boot "$UDID"
-          xcrun simctl bootstatus "$UDID" -b >/dev/null
-          xcrun simctl install "$UDID" src/ios/iosApp/build/DerivedData/Build/Products/Release-iphonesimulator/Cirro.app
+          lim 300 xcrun simctl bootstatus "$UDID" -b >/dev/null || echo "bootstatus 超时，继续"
+          lim 180 xcrun simctl install "$UDID" src/ios/iosApp/build/DerivedData/Build/Products/Release-iphonesimulator/Cirro.app
           START=$(date -u +"%Y-%m-%d %H:%M:%S")
           xcrun simctl launch --console-pty "$UDID" com.nevoit.cirro > smoke/console.log 2>&1 &
           sleep 45
-          xcrun simctl io "$UDID" screenshot smoke/screen.png >/dev/null 2>&1 || true
-          if xcrun simctl spawn "$UDID" launchctl list | grep -q com.nevoit.cirro; then echo ALIVE > smoke/result.txt; else echo DEAD > smoke/result.txt; fi
-          xcrun simctl spawn "$UDID" log show --start "$START" --predicate 'process == "Cirro"' --style compact > smoke/system.log 2>&1 || true
+          lim 60 xcrun simctl io "$UDID" screenshot smoke/screen.png >/dev/null 2>&1 || true
+          if lim 60 xcrun simctl spawn "$UDID" launchctl list | grep -q com.nevoit.cirro; then echo ALIVE > smoke/result.txt; else echo DEAD > smoke/result.txt; fi
+          lim 120 xcrun simctl spawn "$UDID" log show --start "$START" --predicate 'process == "Cirro"' --style compact > smoke/system.log 2>&1 || true
           cp ~/Library/Logs/DiagnosticReports/Cirro* smoke/ 2>/dev/null || true
           # 公开日志只留结论和 App 自己打的日志行；崩溃报告、系统日志只进私有 Release
           echo "result: $(cat smoke/result.txt)"
