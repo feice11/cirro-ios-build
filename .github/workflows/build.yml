@@ -19,7 +19,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: cirro-ios-build
+  # 按分支分组：不同分支可以并行构建，同一分支新构建顶掉旧的
+  group: cirro-ios-build-${{ inputs.ref }}
   cancel-in-progress: true
 
 env:
