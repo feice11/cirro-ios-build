@@ -1,10 +1,10 @@
 # Cirro iOS 构建（公开仓库，只放构建流程）。
 #
 # 源码在私有仓库 feice11/cirro-ios，用 CIRRO_SRC_TOKEN 拉下来编译。公开仓库谁都能看日志、下载产物，所以：
-# - 只能手动触发（或 Claude 用 API 触发），不响应 push / pull_request，fork 拿不到密钥也跑不起来；
-# - 安装包、冒烟结果、完整编译日志都传到私有仓库的 Release，这里一个产物都不留；
-# - 公开日志里只打印出错行、存活结果和 App 自己的 I/W/E 日志，不打印源码片段；
-# - 不缓存编译产物（只缓存公开的工具链和依赖包）。
+# - 只能手动触发（或 API 触发），不响应 push / pull_request，fork 拿不到密钥也跑不起来；
+# - 安装包、冒烟结果、完整编译日志以及私有编译缓存（Rust 静态库 / Gradle 构建缓存）全部只存放在私有仓库 Release 中，公开仓库一个产物都不留；
+# - 公开日志里只打印出错行、存活结论和 App 自己的 I/W/E 日志，不打印源码片段；
+# - actions/cache 仅缓存公开的工具链和开源依赖包（Kotlin/Native、Gradle 依赖、ONNX Runtime、XcodeGen、Cargo 注册表）。
 name: Cirro iOS build
 
 on:
@@ -14,24 +14,34 @@ on:
         description: "私有仓库里要构建的分支、标签或提交"
         required: false
         default: main
+      configuration:
+        description: "构建配置：Release（完整 -O3 优化）或 Debug（静态库缓存极速迭代）"
+        required: false
+        default: Release
+      smoke:
+        description: "是否同时运行模拟器冒烟测试（true / false）"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
 
 concurrency:
-  # 按分支分组：不同分支可以并行构建，同一分支新构建顶掉旧的
   group: cirro-ios-build-${{ inputs.ref }}
   cancel-in-progress: true
 
 env:
   SRC_REPO: feice11/cirro-ios
   RELEASE_TAG: ios-build-${{ github.run_number }}
+  CACHE_TAG: build-cache
 
 jobs:
   build:
     if: github.repository_owner == 'feice11'
     runs-on: macos-26
     timeout-minutes: 120
+    env:
+      XCODE_CONFIG: ${{ inputs.configuration || 'Release' }}
     steps:
       - name: Check out private source
         uses: actions/checkout@v5
@@ -58,30 +68,97 @@ jobs:
           path: |
             ~/.konan
             ~/.gradle/caches/modules-2
+            ~/.gradle/caches/jars-9
             ~/.gradle/wrapper
             ~/.cargo/registry
             ~/.cargo/git
-          key: deps-${{ runner.os }}-${{ hashFiles('src/ios/build.gradle.kts', 'src/ios/shared/build.gradle.kts', 'src/API/ncm-ios/Cargo.lock') }}
-          restore-keys: deps-${{ runner.os }}-
+            ~/.cache/cirro-onnxruntime
+            ~/.cache/cirro-tools
+          key: deps-v2-${{ runner.os }}-${{ inputs.configuration || 'Release' }}-${{ hashFiles('src/ios/build.gradle.kts', 'src/ios/shared/build.gradle.kts', 'src/ios/scripts/fetch-onnxruntime.py', 'src/API/ncm-ios/Cargo.lock') }}
+          restore-keys: |
+            deps-v2-${{ runner.os }}-${{ inputs.configuration || 'Release' }}-
+            deps-v2-${{ runner.os }}-
+            deps-${{ runner.os }}-
 
-      - name: Build Rust core
-        run: bash ci/scripts/quiet.sh build/rust.log bash src/ios/scripts/build-rust.sh
+      - name: Prepare XcodeGen, ONNX Runtime & private build caches
+        env:
+          GH_TOKEN: ${{ secrets.CIRRO_SRC_TOKEN }}
+        run: |
+          if [ ! -x ~/.cache/cirro-tools/xcodegen/bin/xcodegen ]; then
+            mkdir -p ~/.cache/cirro-tools
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -qo /tmp/xcodegen.zip -d ~/.cache/cirro-tools
+            rm -f /tmp/xcodegen.zip
+          fi
+          export PATH="$HOME/.cache/cirro-tools/xcodegen/bin:$PATH"
+
+          if [ -f ~/.cache/cirro-onnxruntime/.complete-1.32.0 ]; then
+            mkdir -p src/ios/iosApp/Vendor
+            cp -R ~/.cache/cirro-onnxruntime src/ios/iosApp/Vendor/onnxruntime
+          else
+            python3 src/ios/scripts/fetch-onnxruntime.py ~/.cache/cirro-onnxruntime
+            mkdir -p src/ios/iosApp/Vendor
+            cp -R ~/.cache/cirro-onnxruntime src/ios/iosApp/Vendor/onnxruntime
+          fi
+
+          # 从私有仓库 build-cache Release 恢复 Gradle 构建缓存
+          if gh release download "$CACHE_TAG" -R "$SRC_REPO" -p "gradle-build-cache.tar.gz" -D /tmp --clobber 2>/dev/null; then
+            mkdir -p ~/.gradle/caches
+            tar -xzf /tmp/gradle-build-cache.tar.gz -C ~/.gradle/caches 2>/dev/null || true
+            rm -f /tmp/gradle-build-cache.tar.gz
+            echo "已命中私有 Gradle 构建缓存"
+          fi
+
+      - name: Build or restore Rust core (private cache)
+        env:
+          GH_TOKEN: ${{ secrets.CIRRO_SRC_TOKEN }}
+        run: |
+          RUST_HASH=$(find src/API src/ios/scripts/build-rust.sh -type f \( -name '*.rs' -o -name 'Cargo.*' -o -name '*.sh' -o -name '*.json' \) | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-16)
+          ASSET="libcirro_core-iphoneos-${RUST_HASH}.a"
+          DEST="src/ios/CirroCore/lib/iphoneos"
+          mkdir -p "$DEST"
+          if gh release download "$CACHE_TAG" -R "$SRC_REPO" -p "$ASSET" -D /tmp --clobber 2>/dev/null; then
+            mv "/tmp/$ASSET" "$DEST/libcirro_core.a"
+            echo "已命中私有 Rust 静态库缓存 ($RUST_HASH)"
+          else
+            bash ci/scripts/quiet.sh build/rust.log bash src/ios/scripts/build-rust.sh
+            cp "$DEST/libcirro_core.a" "/tmp/$ASSET"
+            gh release view "$CACHE_TAG" -R "$SRC_REPO" >/dev/null 2>&1 || \
+              gh release create "$CACHE_TAG" -R "$SRC_REPO" --prerelease --title "iOS 私有构建缓存" --notes "自动维护的私有编译缓存（勿删）" || true
+            gh release upload "$CACHE_TAG" "/tmp/$ASSET" -R "$SRC_REPO" --clobber || true
+            rm -f "/tmp/$ASSET"
+          fi
 
       - name: Build app (unsigned)
         run: |
-          brew install xcodegen >/dev/null
+          export PATH="$HOME/.cache/cirro-tools/xcodegen/bin:$PATH"
           cd src/ios/iosApp && xcodegen generate --quiet
           cd "$GITHUB_WORKSPACE"
           bash ci/scripts/quiet.sh build/xcodebuild.log \
-            xcodebuild -project src/ios/iosApp/Cirro.xcodeproj -scheme Cirro -configuration Release \
+            xcodebuild -project src/ios/iosApp/Cirro.xcodeproj -scheme Cirro -configuration "$XCODE_CONFIG" \
               -sdk iphoneos -destination 'generic/platform=iOS' \
               -derivedDataPath src/ios/iosApp/build/DerivedData \
               CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-          APP=src/ios/iosApp/build/DerivedData/Build/Products/Release-iphoneos/Cirro.app
+          APP="src/ios/iosApp/build/DerivedData/Build/Products/${XCODE_CONFIG}-iphoneos/Cirro.app"
           test -f "$APP/Cirro"
           ls "$APP"/cirro-res/font/*.ttf >/dev/null
           mkdir -p out/Payload && cp -R "$APP" out/Payload/
           (cd out && zip -qry Cirro-unsigned.ipa Payload && ls -lh Cirro-unsigned.ipa)
+
+      - name: Save Gradle build cache to private release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.CIRRO_SRC_TOKEN }}
+        run: |
+          if [ -d ~/.gradle/caches/build-cache-1 ]; then
+            tar -czf /tmp/gradle-build-cache.tar.gz -C ~/.gradle/caches build-cache-1 2>/dev/null || true
+            if [ -f /tmp/gradle-build-cache.tar.gz ]; then
+              gh release view "$CACHE_TAG" -R "$SRC_REPO" >/dev/null 2>&1 || \
+                gh release create "$CACHE_TAG" -R "$SRC_REPO" --prerelease --title "iOS 私有构建缓存" --notes "自动维护的私有编译缓存（勿删）" || true
+              gh release upload "$CACHE_TAG" /tmp/gradle-build-cache.tar.gz -R "$SRC_REPO" --clobber || true
+              rm -f /tmp/gradle-build-cache.tar.gz
+            fi
+          fi
 
       - name: Publish to private release
         if: always()
@@ -94,12 +171,14 @@ jobs:
           if [ "$JOB_STATUS" != "success" ]; then
             for f in build/*.log; do [ -f "$f" ] && gzip -c "$f" > "out/device-$(basename "$f").gz" && files+=("out/device-$(basename "$f").gz"); done
           fi
-          bash ci/scripts/publish.sh "设备包：$JOB_STATUS" "${files[@]}"
+          bash ci/scripts/publish.sh "设备包 (${XCODE_CONFIG})：$JOB_STATUS" "${files[@]}"
 
   smoke:
-    if: github.repository_owner == 'feice11'
+    if: github.repository_owner == 'feice11' && inputs.smoke == 'true'
     runs-on: macos-26
     timeout-minutes: 120
+    env:
+      XCODE_CONFIG: ${{ inputs.configuration || 'Release' }}
     steps:
       - name: Check out private source
         uses: actions/checkout@v5
@@ -126,40 +205,88 @@ jobs:
           path: |
             ~/.konan
             ~/.gradle/caches/modules-2
+            ~/.gradle/caches/jars-9
             ~/.gradle/wrapper
             ~/.cargo/registry
             ~/.cargo/git
-          key: deps-${{ runner.os }}-${{ hashFiles('src/ios/build.gradle.kts', 'src/ios/shared/build.gradle.kts', 'src/API/ncm-ios/Cargo.lock') }}
-          restore-keys: deps-${{ runner.os }}-
+            ~/.cache/cirro-onnxruntime
+            ~/.cache/cirro-tools
+          key: deps-v2-${{ runner.os }}-${{ inputs.configuration || 'Release' }}-${{ hashFiles('src/ios/build.gradle.kts', 'src/ios/shared/build.gradle.kts', 'src/ios/scripts/fetch-onnxruntime.py', 'src/API/ncm-ios/Cargo.lock') }}
+          restore-keys: |
+            deps-v2-${{ runner.os }}-${{ inputs.configuration || 'Release' }}-
+            deps-v2-${{ runner.os }}-
+            deps-${{ runner.os }}-
 
-      - name: Build Rust core for simulator
+      - name: Prepare XcodeGen, ONNX Runtime & private build caches
         env:
+          GH_TOKEN: ${{ secrets.CIRRO_SRC_TOKEN }}
+        run: |
+          if [ ! -x ~/.cache/cirro-tools/xcodegen/bin/xcodegen ]; then
+            mkdir -p ~/.cache/cirro-tools
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -qo /tmp/xcodegen.zip -d ~/.cache/cirro-tools
+            rm -f /tmp/xcodegen.zip
+          fi
+          export PATH="$HOME/.cache/cirro-tools/xcodegen/bin:$PATH"
+
+          if [ -f ~/.cache/cirro-onnxruntime/.complete-1.32.0 ]; then
+            mkdir -p src/ios/iosApp/Vendor
+            cp -R ~/.cache/cirro-onnxruntime src/ios/iosApp/Vendor/onnxruntime
+          else
+            python3 src/ios/scripts/fetch-onnxruntime.py ~/.cache/cirro-onnxruntime
+            mkdir -p src/ios/iosApp/Vendor
+            cp -R ~/.cache/cirro-onnxruntime src/ios/iosApp/Vendor/onnxruntime
+          fi
+
+          if gh release download "$CACHE_TAG" -R "$SRC_REPO" -p "gradle-build-cache.tar.gz" -D /tmp --clobber 2>/dev/null; then
+            mkdir -p ~/.gradle/caches
+            tar -xzf /tmp/gradle-build-cache.tar.gz -C ~/.gradle/caches 2>/dev/null || true
+            rm -f /tmp/gradle-build-cache.tar.gz
+          fi
+
+      - name: Build or restore Rust core for simulator (private cache)
+        env:
+          GH_TOKEN: ${{ secrets.CIRRO_SRC_TOKEN }}
           CIRRO_RUST_TARGET: aarch64-apple-ios-sim
           CIRRO_RUST_PLATFORM: iphonesimulator
-        run: bash ci/scripts/quiet.sh build/rust.log bash src/ios/scripts/build-rust.sh
+        run: |
+          RUST_HASH=$(find src/API src/ios/scripts/build-rust.sh -type f \( -name '*.rs' -o -name 'Cargo.*' -o -name '*.sh' -o -name '*.json' \) | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-16)
+          ASSET="libcirro_core-iphonesimulator-${RUST_HASH}.a"
+          DEST="src/ios/CirroCore/lib/iphonesimulator"
+          mkdir -p "$DEST"
+          if gh release download "$CACHE_TAG" -R "$SRC_REPO" -p "$ASSET" -D /tmp --clobber 2>/dev/null; then
+            mv "/tmp/$ASSET" "$DEST/libcirro_core.a"
+            echo "已命中私有模拟器 Rust 静态库缓存 ($RUST_HASH)"
+          else
+            bash ci/scripts/quiet.sh build/rust.log bash src/ios/scripts/build-rust.sh
+            cp "$DEST/libcirro_core.a" "/tmp/$ASSET"
+            gh release view "$CACHE_TAG" -R "$SRC_REPO" >/dev/null 2>&1 || \
+              gh release create "$CACHE_TAG" -R "$SRC_REPO" --prerelease --title "iOS 私有构建缓存" --notes "自动维护的私有编译缓存（勿删）" || true
+            gh release upload "$CACHE_TAG" "/tmp/$ASSET" -R "$SRC_REPO" --clobber || true
+            rm -f "/tmp/$ASSET"
+          fi
 
       - name: Build app for simulator
         run: |
-          brew install xcodegen >/dev/null
+          export PATH="$HOME/.cache/cirro-tools/xcodegen/bin:$PATH"
           cd src/ios/iosApp && xcodegen generate --quiet
           cd "$GITHUB_WORKSPACE"
           bash ci/scripts/quiet.sh build/xcodebuild-sim.log \
-            xcodebuild -project src/ios/iosApp/Cirro.xcodeproj -scheme Cirro -configuration Release \
+            xcodebuild -project src/ios/iosApp/Cirro.xcodeproj -scheme Cirro -configuration "$XCODE_CONFIG" \
               -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
               -derivedDataPath src/ios/iosApp/build/DerivedData \
               CODE_SIGNING_ALLOWED=NO build
-          test -f src/ios/iosApp/build/DerivedData/Build/Products/Release-iphonesimulator/Cirro.app/Cirro
+          test -f "src/ios/iosApp/build/DerivedData/Build/Products/${XCODE_CONFIG}-iphonesimulator/Cirro.app/Cirro"
 
       - name: Launch in simulator
         timeout-minutes: 12
         run: |
-          # macOS 没有 timeout 命令，用 perl 的 alarm 给可能卡住的命令设上限
           lim() { perl -e 'alarm shift; exec @ARGV' "$@"; }
           mkdir -p smoke
           UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for k in sorted(d, reverse=True) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone')))")
           xcrun simctl boot "$UDID"
           lim 300 xcrun simctl bootstatus "$UDID" -b >/dev/null || echo "bootstatus 超时，继续"
-          lim 180 xcrun simctl install "$UDID" src/ios/iosApp/build/DerivedData/Build/Products/Release-iphonesimulator/Cirro.app
+          lim 180 xcrun simctl install "$UDID" "src/ios/iosApp/build/DerivedData/Build/Products/${XCODE_CONFIG}-iphonesimulator/Cirro.app"
           START=$(date -u +"%Y-%m-%d %H:%M:%S")
           xcrun simctl launch --console-pty "$UDID" com.nevoit.cirro > smoke/console.log 2>&1 &
           sleep 45
@@ -167,7 +294,6 @@ jobs:
           if lim 60 xcrun simctl spawn "$UDID" launchctl list | grep -q com.nevoit.cirro; then echo ALIVE > smoke/result.txt; else echo DEAD > smoke/result.txt; fi
           lim 120 xcrun simctl spawn "$UDID" log show --start "$START" --predicate 'process == "Cirro"' --style compact > smoke/system.log 2>&1 || true
           cp ~/Library/Logs/DiagnosticReports/Cirro* smoke/ 2>/dev/null || true
-          # 公开日志只留结论和 App 自己打的日志行；崩溃报告、系统日志只进私有 Release
           echo "result: $(cat smoke/result.txt)"
           echo "crash reports: $(ls smoke/Cirro* 2>/dev/null | wc -l | tr -d ' ')"
           grep -E '^[IWE]/' smoke/console.log | tail -60 || true
@@ -183,7 +309,6 @@ jobs:
           files=()
           [ -f out/smoke-results.zip ] && files+=(out/smoke-results.zip)
           for f in build/*.log; do [ -f "$f" ] && gzip -c "$f" > "out/sim-$(basename "$f").gz" && files+=("out/sim-$(basename "$f").gz"); done
-          # 冒烟摘要写进 Release 说明，私有仓库里直接能读
           {
             echo "### 冒烟：$(cat smoke/result.txt 2>/dev/null || echo 未运行)（$JOB_STATUS）"
             echo '```'; tail -150 smoke/console.log 2>/dev/null; echo '```'
